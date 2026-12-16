@@ -142,7 +142,7 @@ try {
   assert.equal(await host.page.locator('#member-profile-name').textContent(), 'Amigo');
   assert.equal(await host.page.locator('#member-profile-photo .avatar').textContent(), 'AM');
   assert.equal(await host.page.locator('#member-profile-photo img').count(), 0);
-  assert.equal(await host.page.locator('#member-profile').innerText(), '×\nAM\nAmigo');
+  assert.equal(await host.page.locator('#member-profile').innerText(), '×\nAM\nAmigo\nVolume de voz\n100%\nVolume da transmissão\n100%');
   assert.equal(await host.page.locator('#close-member-profile').evaluate(el => el === document.activeElement), true);
   await host.page.locator('#member-profile').evaluate(dialog => Promise.all(dialog.getAnimations().map(animation => animation.finished)));
   const layout = await host.page.evaluate(() => {
@@ -162,8 +162,8 @@ try {
   await host.page.locator('#member-profile-name').click(); assert.equal(await host.page.locator('#member-profile').evaluate(el => el.open), true);
   await host.page.keyboard.press('Escape'); await closed(host.page); await preserved(host.page);
   await row.focus(); await host.page.keyboard.press('Space'); await host.page.keyboard.press('Tab');
-  // Tab goes from Fechar to the person's volume and stays inside the card.
-  assert.equal(await host.page.locator('#member-profile').evaluate(el => el.contains(document.activeElement) && document.activeElement.id === 'member-volume'), true, 'Tab permanece no modal');
+  // Tab goes from Fechar to the person's volume controls (voice first) and stays inside the card.
+  assert.equal(await host.page.locator('#member-profile').evaluate(el => el.contains(document.activeElement) && document.activeElement.closest('#member-volumes') && document.activeElement.dataset.audioKind === 'voice'), true, 'Tab permanece no modal');
   await host.page.keyboard.press('Shift+Tab'); await host.page.keyboard.press('Space'); await closed(host.page); await preserved(host.page);
   result.checks.push('Nome/avatar/Enter/Espaço abrem; botão/clique fora/Esc fecham; Tab contido e foco devolvido; Esc/M/F não afetam chamada');
 

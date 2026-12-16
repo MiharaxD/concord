@@ -16,7 +16,10 @@ let viewedMember = null, profilePointerOutside = false, profileOpener;
 let discordPending = false;
 let discordFriends = [], friendsGeneration = 0, friendsInvite = '', friendPhotoObserver, discordFavorites = [], discordRecent = [];
 const friendInvites = new Map();
-const tiles = new Map(), volumes = new Map(), levels = new Map();
+const tiles = new Map(), levels = new Map();
+// Per-person audio, only for you (0.9.7+): voice and stream have their own volume and mute. Not saved: member IDs change on every connection.
+const personAudio = new Map();
+let forceMuted = false, shareBlocked = false, kicked = false, menuMember = null, menuOpener, menuKey = '', menuKeyAt = 0, pointerAt = 0, kickTarget = null;
 let peopleKey = '', levelContext;
 let stream, display, audioContext, mixDestination, selectedSource, starting = false, liveSince = 0, sideHidden = true;
 let selectedAudioSource, appAudioContext, appAudioNode, unsubscribeAppAudio, unsubscribeAppAudioError;
@@ -154,6 +157,7 @@ $('clip-ignore').onclick = () => { knownInvites.add(inviteKey(clipInvite)); hide
 $('clip-join').onclick = () => { const value = clipInvite; knownInvites.add(inviteKey(value)); hideClip(); receiveInvite(value); };
 addEventListener('focus', () => void checkClipboard());
 function showView(view) {
+  closeMemberMenu();
   document.body.dataset.view = view; $('home-view').hidden = view !== 'home'; $('room-view').hidden = view !== 'room';
   $('home-tab').classList.toggle('selected', view === 'home'); $('host-tab').classList.toggle('selected', view === 'room');
   $('host-tab').hidden = !target; $('room-people').hidden = view !== 'room';
@@ -434,12 +438,9 @@ function tile(member, own = false) {
     pip.onclick = event => { if (!element.classList.contains('camera-only')) event.stopPropagation(); };
     const top = document.createElement('div'); top.className = 'tile-top';
     const live = document.createElement('span'); live.className = 'tile-live'; live.textContent = 'AO VIVO'; top.append(live);
-    // Per-person volume, multiplied by the room volume; shown on hover like Discord's user volume.
+    // Stream volume (screen/app sound) for you only, multiplied by the room volume; the voice has its own control.
     if (!own) {
-      const volume = document.createElement('label'); volume.className = 'tile-volume'; volume.onclick = event => event.stopPropagation();
-      const slider = document.createElement('input'); slider.type = 'range'; slider.min = '0'; slider.max = '1'; slider.step = '0.05'; slider.value = String(volumes.get(member.id) ?? 1);
-      slider.oninput = () => { volumes.set(member.id, Number(slider.value)); applyAudio(); };
-      volume.append(svgIcon('icon-speaker'), slider); top.append(volume);
+      const volume = document.createElement('div'); volume.className = 'tile-volume'; volume.onclick = event => event.stopPropagation(); top.append(volume);
     }
     const tools = document.createElement('div'); tools.className = 'tile-tools';
     const quality = document.createElement('span'); quality.className = 'tile-quality'; quality.hidden = true;
@@ -459,8 +460,7 @@ function tile(member, own = false) {
   const face = avatar(member, 'label-avatar'); face.title = own ? 'Ver seu perfil' : 'Abrir perfil de ' + member.name;
   face.onclick = event => { event.stopPropagation(); openMemberProfile(member.id); };
   item.label.replaceChildren(face, document.createTextNode(member.name), ...(own ? [youTag()] : []));
-  item.top.querySelector('.tile-volume')?.setAttribute('title', 'Volume de ' + member.name);
-  item.top.querySelector('.tile-volume input')?.setAttribute('aria-label', 'Volume de ' + member.name);
+  if (!own && item.volumeName !== member.name) { item.volumeName = member.name; item.top.querySelector('.tile-volume')?.replaceChildren(audioMute(member, 'stream'), audioSlider(member, 'stream')); }
   applyAudio(); return item.video;
 }
 // Real resolution, frame rate and (on direct routes) bitrate of each received stream, shown on the tile while hovered.
@@ -567,12 +567,47 @@ function removeTile(id) {
   if (!item.own) { item.video.pause(); item.video.srcObject = null; item.video.removeAttribute('src'); item.video.load(); }
   item.element.remove(); tiles.delete(id); if (focus === id) focus = null; renderTiles();
 }
+function audioOf(id) { return { voice: 1, stream: 1, voiceOff: false, streamOff: false, ...personAudio.get(String(id).replace(/:camera$/, '')) }; }
+function setPersonAudio(id, change) { personAudio.set(id, { ...audioOf(id), ...change }); applyAudio(); syncAudioControls(id); }
+const AUDIO_KINDS = { voice: ['Volume de voz', 'a voz', 'icon-mic', 'icon-mic-off'], stream: ['Volume da transmissão', 'o som da transmissão', 'icon-speaker', 'icon-speaker-off'] };
+// Every copy of a control (tile, profile card, context menu) carries data-audio-for/-kind and is repainted together.
+function paintAudioControl(control, state = audioOf(control.dataset.audioFor)) {
+  const kind = control.dataset.audioKind, off = state[kind + 'Off'], [, what, on, mute] = AUDIO_KINDS[kind], percent = Math.round(state[kind] * 100) + '%';
+  if (control.type === 'range') { control.value = String(state[kind]); control.setAttribute('aria-valuetext', percent); control.classList.toggle('off', off); }
+  else if (control.tagName === 'BUTTON') {
+    control.setAttribute('aria-pressed', String(off)); control.replaceChildren(svgIcon(off ? mute : on));
+    control.title = (off ? 'Voltar a ouvir ' : 'Silenciar ') + what + ' de ' + control.dataset.audioName + ' (só para você)'; control.setAttribute('aria-label', control.title);
+  } else control.textContent = off ? 'Silenciado' : percent;
+}
+function syncAudioControls(id) { for (const control of document.querySelectorAll('[data-audio-for]')) if (control.dataset.audioFor === id) paintAudioControl(control); }
+function audioControl(element, member, kind) { element.dataset.audioFor = member.id; element.dataset.audioKind = kind; element.dataset.audioName = member.name; paintAudioControl(element); return element; }
+function audioMute(member, kind) {
+  const button = document.createElement('button'); button.type = 'button'; button.className = 'audio-mute';
+  button.onclick = event => { event.stopPropagation(); setPersonAudio(member.id, { [kind + 'Off']: !audioOf(member.id)[kind + 'Off'] }); };
+  return audioControl(button, member, kind);
+}
+function audioSlider(member, kind) {
+  const slider = document.createElement('input'); slider.type = 'range'; slider.min = '0'; slider.max = '1'; slider.step = '0.05';
+  slider.setAttribute('aria-label', AUDIO_KINDS[kind][0] + ' de ' + member.name); slider.title = slider.getAttribute('aria-label');
+  slider.oninput = () => setPersonAudio(member.id, { [kind]: Number(slider.value) });
+  return audioControl(slider, member, kind);
+}
+// Labelled row (profile card and context menu): name, value, mute button and slider.
+function audioRow(member, kind) {
+  const row = document.createElement('div'); row.className = 'audio-row';
+  const head = document.createElement('div'); head.className = 'audio-row-head';
+  const label = document.createElement('span'); label.textContent = AUDIO_KINDS[kind][0];
+  const value = audioControl(document.createElement('span'), member, kind); value.className = 'audio-row-value';
+  const controls = document.createElement('div'); controls.className = 'audio-row-controls'; controls.append(audioMute(member, kind), audioSlider(member, kind));
+  head.append(label, value); row.append(head, controls); return row;
+}
 function applyAudio() {
   for (const item of tiles.values()) {
-    item.video.defaultMuted = item.own; item.video.muted = item.own || muted || (focus !== null && focus !== item.member.id);
-    item.video.volume = Number($('volume').value) * (volumes.get(item.member.id.replace(/:camera$/, '')) ?? 1);
+    const own = audioOf(item.member.id);
+    item.video.defaultMuted = item.own; item.video.muted = item.own || muted || own.streamOff || (focus !== null && focus !== item.member.id);
+    item.video.volume = Number($('volume').value) * own.stream;
   }
-  for (const [id, audio] of voices) { audio.muted = muted; audio.volume = Number($('volume').value) * (volumes.get(id) ?? 1); }
+  for (const [id, audio] of voices) { const own = audioOf(id); audio.muted = muted || own.voiceOff; audio.volume = Number($('volume').value) * own.voice; }
   void applySpeaker();
   $('sound-label').textContent = muted ? 'Ativar som' : 'Silenciar'; $('sound-button').setAttribute('aria-pressed', String(muted));
   $('sound-button').title = (muted ? 'Ativar som da sala' : 'Silenciar som da sala') + ' (M)';
@@ -597,7 +632,7 @@ function personCard(member) {
   card.title = own ? 'Ver seu perfil' : 'Abrir perfil de ' + member.name; card.onclick = () => openMemberProfile(member.id);
   const name = document.createElement('span'); name.className = 'person-name'; name.textContent = member.name; if (own) name.append(youTag());
   if (member.id === 'host') name.prepend(svgIcon('icon-crown', 'crown'));
-  if (member.stream?.voice && member.stream.muted) name.append(svgIcon('icon-mic-off', 'muted-icon'));
+  if (member.stream?.voice && member.stream.muted || member.forceMuted) name.append(svgIcon('icon-mic-off', member.forceMuted ? 'muted-icon forced' : 'muted-icon'));
   card.append(avatar(member, 'person-avatar'), name); return card;
 }
 function inviteCard() {
@@ -611,7 +646,7 @@ function inviteCard() {
 // Everyone in the room has a card, Discord style; people without video shrink to a strip under the streams.
 function renderPeople() {
   const list = self ? members.filter(member => !tiles.has(member.id)) : [], lonely = Boolean(self) && members.length <= 1 && Boolean($('invite-link').value);
-  const key = JSON.stringify([self, lonely, list.map(member => [member.id, member.name, member.photo, member.accentColor, member.stream?.voice && member.stream.muted])]);
+  const key = JSON.stringify([self, lonely, list.map(member => [member.id, member.name, member.photo, member.accentColor, member.stream?.voice && member.stream.muted, member.forceMuted])]);
   if (key === peopleKey) return;
   peopleKey = key; $('people-grid').replaceChildren(...list.map(personCard), ...(lonely ? [inviteCard()] : []));
 }
@@ -640,14 +675,14 @@ function renderMembers() {
   $('audience-list').replaceChildren();
   for (const member of members) {
     const own = member.id === self, row = document.createElement('button'); row.type = 'button'; row.className = 'audience-row ' + (own ? 'audience-me' : 'audience-person'); row.dataset.member = member.id;
-    row.title = member.name + (member.stream?.active ? ' · transmitindo' : ' · assistindo');
+    row.title = member.name + (member.stream?.active ? ' · transmitindo' : ' · assistindo') + (member.forceMuted ? ' · mutado por quem criou a sala' : '') + (member.shareBlocked ? ' · transmissão bloqueada' : '');
     row.setAttribute('aria-label', own ? 'Ver seu perfil' : 'Abrir perfil de ' + member.name); row.setAttribute('aria-haspopup', 'dialog');
     row.setAttribute('aria-controls', 'member-profile'); row.setAttribute('aria-expanded', String(viewedMember === member.id));
     row.onclick = () => openMemberProfile(member.id);
     const text = document.createElement('span'); text.className = 'audience-name'; text.textContent = member.name + (own ? ' (você)' : '');
     const icons = document.createElement('span'); icons.className = 'row-icons';
     if (member.id === 'host') icons.append(svgIcon('icon-crown', 'crown'));
-    if (member.stream?.voice && member.stream.muted) icons.append(svgIcon('icon-mic-off', 'muted-icon'));
+    if (member.stream?.voice && member.stream.muted || member.forceMuted) icons.append(svgIcon('icon-mic-off', member.forceMuted ? 'muted-icon forced' : 'muted-icon'));
     if (member.stream?.camera) icons.append(svgIcon('icon-camera'));
     if (member.stream?.active && member.stream.screen !== false) { const live = document.createElement('span'); live.className = 'live-pill'; live.textContent = 'AO VIVO'; icons.append(live); }
     row.append(avatar(member), text, icons); $('audience-list').append(row);
@@ -655,7 +690,8 @@ function renderMembers() {
     const item = tiles.get(member.id); if (item) tile(member);
     if (cameraViews.has(member.id)) placeCamera(member.id);
   }
-  localTile(); renderTiles(); renderMemberProfile();
+  localTile(); renderTiles(); renderMemberProfile(); refreshMemberMenu();
+  if (kickTarget && !members.some(member => member.id === kickTarget)) closeKick();
 }
 // Green pulse on whoever is talking: your own mic and the voice received from each person.
 function watchLevels() {
@@ -685,8 +721,10 @@ function renderMemberProfile() {
   const found = members.find(person => person.id === viewedMember), own = viewedMember === self;
   if (!found || !self || document.body.dataset.view !== 'room') { closeMemberProfile(); return; }
   const member = own ? { ...found, ...visualProfile(config.profile) } : found;
-  $('member-profile-edit').hidden = !own; $('member-volume-row').hidden = own;
-  $('member-volume').value = String(volumes.get(member.id) ?? 1); $('member-volume').setAttribute('aria-label', 'Volume de ' + member.name);
+  $('member-profile-edit').hidden = !own; $('member-volumes').hidden = own;
+  // Rebuilt only for another person or name, so a roster update never interrupts a drag.
+  const volumeKey = own ? '' : member.id + '\n' + member.name;
+  if ($('member-volumes').dataset.key !== volumeKey) { $('member-volumes').dataset.key = volumeKey; $('member-volumes').replaceChildren(...(own ? [] : [audioRow(member, 'voice'), audioRow(member, 'stream')])); }
   $('member-profile-photo').replaceChildren(avatar(member, 'member-card-avatar'));
   $('member-profile-name').textContent = member.name;
   renderBanner($('member-profile-banner'), member);
@@ -703,6 +741,7 @@ function closeMemberProfile() {
   const id = viewedMember, opener = profileOpener; viewedMember = null;
   if (dialog.open) dialog.close();
   $('member-profile-photo').replaceChildren(); $('member-profile-name').textContent = ''; $('member-profile-edit').hidden = true; profileOpener = undefined;
+  $('member-volumes').replaceChildren(); $('member-volumes').dataset.key = '';
   renderBanner($('member-profile-banner'), {});
   for (const row of $('audience-list').children) row.setAttribute('aria-expanded', 'false');
   if (document.body.dataset.view === 'room') {
@@ -714,6 +753,94 @@ function outsideMemberProfile(event) {
   const box = $('member-profile').getBoundingClientRect();
   return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
 }
+// Context menu (right click, menu key or Shift+F10) on a person in the list, the people cards or a stream tile.
+const MENU_TARGETS = '#audience-list [data-member], #people-grid [data-member], #streams-grid .stream-tile[data-member]';
+function memberMenuState(member) {
+  return JSON.stringify([member.id, member.name, member.photo, member.banner, member.accentColor, member.forceMuted, member.shareBlocked, member.stream, role, focus === member.id, tiles.has(member.id), chat.enabled, self]);
+}
+function menuItem(key, label, icon, run, className = '') {
+  const button = document.createElement('button'); button.type = 'button'; button.className = 'member-menu-item ' + className; button.dataset.menuKey = key;
+  button.append(svgIcon(icon), label); button.onclick = () => { closeMemberMenu(true); run(); }; return button;
+}
+function memberStatus(member) {
+  return [member.id === 'host' ? 'Criou a sala' : '', screenLive(member) ? 'Transmitindo' + (member.stream.label ? ': ' + member.stream.label : '') : member.stream?.camera ? 'Câmera ligada' : '',
+    member.forceMuted ? 'Mutado para todos' : member.stream?.voice && member.stream.muted ? 'Microfone mutado' : '', member.shareBlocked ? 'Transmissão bloqueada' : ''].filter(Boolean).join(' · ');
+}
+function buildMemberMenu(member) {
+  const own = member.id === self, menu = $('member-menu'), shown = own ? { ...member, ...visualProfile(config.profile) } : member;
+  const head = document.createElement('div'); head.className = 'member-menu-head';
+  const banner = document.createElement('div'); banner.className = 'member-menu-banner'; renderBanner(banner, shown);
+  const name = document.createElement('strong'); name.id = 'member-menu-name'; name.textContent = shown.name; if (own) name.append(youTag());
+  if (member.id === 'host') name.prepend(svgIcon('icon-crown', 'crown'));
+  const status = document.createElement('small'); status.textContent = memberStatus(member); status.hidden = !status.textContent;
+  const ident = document.createElement('div'); ident.className = 'member-menu-ident'; ident.append(name, status);
+  head.append(banner, avatar(shown, 'member-menu-avatar'), ident);
+  const parts = [head];
+  if (!own) { const audio = document.createElement('div'); audio.className = 'member-menu-audio'; audio.append(audioRow(member, 'voice'), audioRow(member, 'stream')); parts.push(audio); }
+  const actions = [];
+  const item = tiles.get(member.id);
+  if (item) {
+    actions.push(menuItem('focus', focus === member.id ? 'Voltar para todas as telas' : 'Assistir em destaque', 'icon-pin', () => { focus = focus === member.id ? null : member.id; renderTiles(); }));
+    actions.push(menuItem('fullscreen', 'Assistir em tela cheia', 'icon-fullscreen', () => { const tile = tiles.get(member.id)?.element; tile?.requestFullscreen().catch(error => notice(error.message, true)); }));
+  }
+  actions.push(menuItem('profile', own ? 'Ver seu perfil' : 'Ver perfil', 'icon-user', () => openMemberProfile(member.id)));
+  if (!own && chat.enabled) actions.push(menuItem('mention', 'Mencionar no chat', 'icon-chat', () => mentionMember(member)));
+  parts.push(menuGroup(actions));
+  // Owner tools: enforced by the server, which only accepts them from the local owner's socket.
+  if (role === 'host' && self === 'host' && !own && member.id !== 'host') parts.push(menuGroup([
+    menuItem('mute', member.forceMuted ? 'Desmutar para todos' : 'Mutar para todos', member.forceMuted ? 'icon-mic' : 'icon-mic-off', () => moderate(member.id, member.forceMuted ? 'unmute' : 'mute')),
+    menuItem('share', member.shareBlocked ? 'Liberar transmissão' : 'Bloquear transmissão', member.shareBlocked ? 'icon-screen' : 'icon-screen-off', () => moderate(member.id, member.shareBlocked ? 'allow-share' : 'block-share')),
+    menuItem('kick', 'Expulsar da sala', 'icon-leave', () => confirmKick(member), 'danger')], 'Quem criou a sala'));
+  menu.replaceChildren(...parts); menu.setAttribute('aria-labelledby', 'member-menu-name');
+}
+function menuGroup(items, title) {
+  const group = document.createElement('div'); group.className = 'member-menu-group'; group.setAttribute('role', 'group');
+  if (title) { const heading = document.createElement('p'); heading.className = 'member-menu-title'; heading.textContent = title; group.setAttribute('aria-label', title); group.append(heading); }
+  group.append(...items); return group;
+}
+function menuControls() { return [...$('member-menu').querySelectorAll('button:not(:disabled), input:not(:disabled)')]; }
+function placeMemberMenu(point) {
+  const menu = $('member-menu'), top = 40, w = menu.offsetWidth, h = Math.min(menu.scrollHeight, innerHeight - top - 8);
+  menu.style.maxHeight = (innerHeight - top - 8) + 'px';
+  menu.style.left = Math.max(8, Math.min(point.x, innerWidth - w - 8)) + 'px'; menu.style.top = Math.max(top, Math.min(point.y, innerHeight - h - 8)) + 'px';
+}
+function anchorPoint(element) { const box = element.getBoundingClientRect(); return box.height > 80 ? { x: box.left + 12, y: box.top + 12 } : { x: box.left + 12, y: box.bottom + 4 }; }
+function openMemberMenu(id, point, opener) {
+  const member = members.find(person => person.id === id);
+  if (!member || !self || document.body.dataset.view !== 'room' || document.querySelector('dialog[open]')) return;
+  closeDeviceMenu(); if (!$('invite-pop').hidden) closeInvitePop();
+  menuMember = id; menuOpener = opener; menuKey = memberMenuState(member); buildMemberMenu(member);
+  // In full screen only the full-screen element is painted, so the menu moves inside it.
+  const layer = document.fullscreenElement || document.body; if ($('member-menu').parentElement !== layer) layer.append($('member-menu'));
+  $('member-menu').hidden = false; placeMemberMenu(point); menuControls()[0]?.focus({ preventScroll: true });
+}
+function closeMemberMenu(restore = false) {
+  if (!menuMember) return;
+  const id = menuMember, opener = menuOpener; menuMember = null; menuOpener = undefined; menuKey = '';
+  $('member-menu').hidden = true; $('member-menu').replaceChildren(); if ($('member-menu').parentElement !== document.body) document.body.append($('member-menu'));
+  if (restore) (opener?.isConnected ? opener : document.querySelector(`#audience-list [data-member="${CSS.escape(id)}"]`))?.focus({ preventScroll: true });
+}
+// Roster updates rebuild the menu only when something it shows changed, keeping the focused control.
+function refreshMemberMenu() {
+  if (!menuMember) return;
+  const member = members.find(person => person.id === menuMember);
+  if (!member || !self || document.body.dataset.view !== 'room') { closeMemberMenu(); return; }
+  const key = memberMenuState(member); if (key === menuKey) return;
+  const active = document.activeElement, focused = $('member-menu').contains(active) ? active.dataset.menuKey || (active.dataset.audioKind ? active.dataset.audioKind + ':' + active.type : '') : '';
+  const box = $('member-menu').getBoundingClientRect(); menuKey = key; buildMemberMenu(member); placeMemberMenu({ x: box.left, y: box.top });
+  if (focused) menuControls().find(control => (control.dataset.menuKey || control.dataset.audioKind + ':' + control.type) === focused)?.focus({ preventScroll: true });
+}
+function moderate(id, action) { if (role === 'host' && members.some(person => person.id === id)) send({ type: 'moderate', to: id, action }); }
+function mentionMember(member) {
+  setSide(false); const input = chat.input; if (!input || input.disabled) return;
+  input.focus(); input.setRangeText('@' + member.name + ' ', input.selectionStart ?? input.value.length, input.selectionEnd ?? input.value.length, 'end');
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+function confirmKick(member) {
+  kickTarget = member.id; $('kick-title').textContent = 'Expulsar ' + member.name + '?';
+  if (!$('kick-dialog').open) $('kick-dialog').showModal(); $('cancel-kick').focus();
+}
+function closeKick() { kickTarget = null; if ($('kick-dialog').open) $('kick-dialog').close(); }
 function setLive(active) {
   $('live-dot').classList.toggle('red', active); $('live-badge').hidden = !active; document.title = $('titlebar-title').textContent = active ? 'Concord · AO VIVO' : 'Concord'; liveSince = active ? Date.now() : 0;
   $('stream-clock').hidden = !active; $('stream-clock').textContent = active ? '00:00:00' : '';
@@ -726,20 +853,21 @@ function lockSettings(locked) {
   $('start-button').hidden = Boolean(stream); $('stop-button').hidden = !stream;
   $('share-live').hidden = !stream; $('share-live-name').textContent = stream ? 'Transmitindo ' + (selectedSource?.name || 'a tela') : '';
   document.querySelector('.source-bar').hidden = $('share-sources').hidden = Boolean(stream);
-  $('start-button').disabled = locked || !selectedSource || socket?.readyState !== WebSocket.OPEN;
+  $('start-button').disabled = locked || !selectedSource || socket?.readyState !== WebSocket.OPEN || shareBlocked;
   $('start-label').textContent = selectedSource ? 'Compartilhar ' + shortName(selectedSource.name, 22) : 'Compartilhar tela';
-  $('start-hint').textContent = stream || starting ? '' : !selectedSource ? 'Escolha uma janela ou tela para começar.' : socket?.readyState !== WebSocket.OPEN ? 'Entre em uma sala para transmitir.' : '';
+  $('start-hint').textContent = stream || starting ? '' : shareBlocked ? 'Quem criou a sala bloqueou sua transmissão.' : !selectedSource ? 'Escolha uma janela ou tela para começar.' : socket?.readyState !== WebSocket.OPEN ? 'Entre em uma sala para transmitir.' : '';
   $('start-hint').hidden = !$('start-hint').textContent;
   $('settings-quality').disabled = $('settings-fps').disabled = locked; $('settings-video-lock').hidden = !stream;
   renderCallBar();
 }
 // Discord-style call bar: quick toggles; the full sharing menu opens in #share-dialog.
 function renderCallBar() {
-  const connected = socket?.readyState === WebSocket.OPEN, mic = Boolean(voiceTrack) && !voiceMuted && !muted;
+  const connected = socket?.readyState === WebSocket.OPEN, mic = Boolean(voiceTrack) && !voiceMuted && !muted && !forceMuted;
   const state = (id, on, title) => { $(id).setAttribute('aria-pressed', String(on)); $(id).title = title; };
-  state('bar-screen', Boolean(stream), stream ? 'Transmitindo a tela: abrir opções ou encerrar' : 'Transmitir tela'); $('bar-screen-label').textContent = stream ? 'Transmitindo' : 'Transmitir tela';
-  state('bar-camera', Boolean(cameraStream), cameraStream ? 'Desligar câmera' : 'Ligar câmera');
-  state('bar-mic', mic, connected && !roomVoice ? 'Quem criou a sala precisa do Concord 0.8.3 ou mais novo para usar voz' : voiceStarting ? 'Ligando microfone…'
+  state('bar-screen', Boolean(stream), stream ? 'Transmitindo a tela: abrir opções ou encerrar' : shareBlocked ? 'Quem criou a sala bloqueou sua transmissão' : 'Transmitir tela'); $('bar-screen-label').textContent = stream ? 'Transmitindo' : 'Transmitir tela';
+  state('bar-camera', Boolean(cameraStream), cameraStream ? 'Desligar câmera' : shareBlocked ? 'Quem criou a sala bloqueou sua transmissão' : 'Ligar câmera');
+  $('bar-mic').classList.toggle('locked', forceMuted); $('bar-screen').classList.toggle('locked', shareBlocked); $('bar-camera').classList.toggle('locked', shareBlocked);
+  state('bar-mic', mic, connected && !roomVoice ? 'Quem criou a sala precisa do Concord 0.8.3 ou mais novo para usar voz' : forceMuted ? 'Quem criou a sala mutou você para todos' : voiceStarting ? 'Ligando microfone…'
     : connected && !voiceTrack ? 'Microfone indisponível: clique para tentar de novo' : mic ? 'Mutar microfone' : 'Desmutar microfone');
   $('bar-mic').disabled = !connected || !roomVoice || voiceStarting;
   $('chat-toggle').setAttribute('aria-expanded', String(!sideHidden)); $('chat-toggle').title = 'Esconder chat (C)';
@@ -779,7 +907,19 @@ function stopVoice() {
   publishState(); renderCallBar();
 }
 // Deafening also silences your mic, like Discord.
-function applyVoice() { if (voiceTrack) voiceTrack.enabled = !voiceMuted && !muted; renderCallBar(); }
+function applyVoice() { if (voiceTrack) voiceTrack.enabled = !voiceMuted && !muted && !forceMuted; renderCallBar(); }
+// The owner's restrictions (0.9.7+) come in the roster; the server enforces them, this only follows along.
+function applyModeration(me) {
+  const nextMuted = Boolean(me?.forceMuted), nextBlocked = Boolean(me?.shareBlocked), lines = [];
+  if (nextMuted !== forceMuted) { forceMuted = nextMuted; applyVoice(); publishState(); lines.push(forceMuted ? 'Quem criou a sala mutou você para todos.' : 'Quem criou a sala liberou seu microfone.'); }
+  if (nextBlocked !== shareBlocked) {
+    shareBlocked = nextBlocked;
+    if (shareBlocked) { if (stream) stopSharing(); if (cameraStream) stopCamera(); if ($('share-dialog').open) $('share-dialog').close(); }
+    lines.push(shareBlocked ? 'Quem criou a sala bloqueou sua transmissão.' : 'Quem criou a sala liberou sua transmissão.');
+    lockSettings(Boolean(stream));
+  }
+  if (lines.length) notice(lines.join(' '), forceMuted || shareBlocked);
+}
 function setVoiceMuted(value) {
   voiceMuted = value; if (!value && muted) { muted = false; applyAudio(); }
   applyVoice(); publishState(); savePreferences();
@@ -931,15 +1071,17 @@ function updateBitrateControls() {
 }
 function publishState() {
   send({ type: 'stream-state', active: Boolean(stream || cameraStream), screen: Boolean(stream), camera: Boolean(cameraStream), label: stream ? selectedSource?.name || '' : cameraStream ? 'Câmera' : '', quality: stream ? qualityLabel() : '', relay: false,
-    voice: Boolean(voiceTrack), muted: voiceMuted || muted });
+    voice: Boolean(voiceTrack), muted: voiceMuted || muted || forceMuted });
 }
 function disconnect() {
-  closeDiscordFriends(); chat.clear(); hideChatToast(); stopVoice(); roomVoice = false; volumes.clear();
+  closeDiscordFriends(); chat.clear(); hideChatToast(); closeMemberMenu(); closeKick(); stopVoice(); roomVoice = false; personAudio.clear(); forceMuted = shareBlocked = false;
   terminal = true; clearTimeout(reconnectTimer); clearTimeout(joinTimer); const previous = socket; socket = undefined; previous?.close();
   $('room-toasts').replaceChildren(); hideConnectionPop(); if ($('settings-dialog').open) $('settings-dialog').close(); media?.close(); media = null; for (const id of [...cameraViews.keys()]) removeCamera(id); self = ''; for (const id of [...tiles.keys()]) removeTile(id); members = []; renderMembers(); renderCallBar();
 }
 function connect(address, token, connectionRole, p2p = false) {
-  disconnect(); role = connectionRole; terminal = false; retries = 0; target = { address, token, role: connectionRole, p2p }; openSocket();
+  // `resume` lets the server keep the owner's restrictions across an automatic reconnect; a new join gets a new key.
+  const resume = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/\+/g, '-').replace(/\//g, '_');
+  disconnect(); role = connectionRole; terminal = false; retries = 0; target = { address, token, role: connectionRole, p2p, resume }; openSocket();
 }
 function joinStage(stage) {
   document.body.dataset.route = stage;
@@ -948,13 +1090,15 @@ function joinStage(stage) {
 function openSocket() {
   if (terminal || !target) return;
   const ws = target.p2p ? connectRoom(target.token, { parseInvite, onStage: joinStage }) : new WebSocket(target.address.replace(/^http/, 'ws') + '/socket');
-  socket = ws; ws.binaryType = 'arraybuffer'; relayStream = 'screen'; status('Conectando');
+  socket = ws; ws.binaryType = 'arraybuffer'; relayStream = 'screen'; kicked = false; status('Conectando');
   media = new RoomMedia({ send, sendBytes, options: () => ({ relay: false, bitrate: bitrate(), fps: qualityPreset(qualityKey()).fps }),
     player: member => tile(member), cameraPlayer, removeCamera, voicePlayer, removeVoice, remove: removeTile, update: renderTiles,
     compatibility: updateRoomMessage,
     error: text => notice(text, true), fatal: text => { stopSharing(); notice(text, true); } });
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: target.token, role: target.role, profile: config.profile, features: ['camera', 'voice'] }));
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: target.token, role: target.role, profile: config.profile, features: ['camera', 'voice'], resume: target.resume }));
   ws.onmessage = event => {
+    // Read at once: the close that follows is handled outside the message queue.
+    if (socket === ws && event.data === '{"type":"kicked"}') kicked = true;
     processing = processing.then(async () => {
       if (socket !== ws) return;
       if (typeof event.data !== 'string') { media.binary(event.data); return; }
@@ -969,7 +1113,7 @@ function openSocket() {
           renderInvite(); lockSettings(Boolean(stream)); publishState(); await media.setStream(stream); await media.setCamera(cameraStream?.getVideoTracks()[0] || null); void startVoice();
         }
         if (msg.type === 'room') roomEvents(members, msg.members);
-        members = msg.members; chat.setMembers(members); await media.roster(self, members); renderMembers();
+        members = msg.members; chat.setMembers(members); applyModeration(members.find(member => member.id === self)); await media.roster(self, members); renderMembers();
       } else if (msg.type === 'tunnel-closed') { if (invite) invite = { ...invite, public: false }; }
       else await media.message(msg);
     }).catch(error => notice('A conexão encontrou um problema: ' + error.message, true));
@@ -979,6 +1123,7 @@ function openSocket() {
     if (socket !== ws) return;
     socket = undefined; media?.close(); for (const id of [...cameraViews.keys()]) removeCamera(id); self = ''; for (const id of [...tiles.keys()]) removeTile(id); members = []; renderMembers(); lockSettings(Boolean(stream));
     if (terminal) return;
+    if (kicked) { stopSharing(); stopCamera(); disconnect(); target = null; role = null; status('Não conectado'); showView('home'); notice(event.reason || 'Você foi removido da sala.', true); return; }
     if (joining && [4001,4002,4003,4005].includes(event.code)) { joinFailure(event.reason || 'Convite inválido. Confira o código.'); return; }
     if ([4001,4002,4003].includes(event.code)) { terminal = true; stopSharing(); stopCamera(); stopVoice(); status('Não conectado'); notice(event.reason || 'Convite inválido.', true); return; }
     // Out of the room the mic is closed, even while retrying; the next welcome opens it again.
@@ -1124,6 +1269,7 @@ async function testAudio() {
   }
 }
 async function startSharing() {
+  if (shareBlocked) { notice('Quem criou a sala bloqueou sua transmissão.', true); return; }
   if (starting || stream || !selectedSource) return;
   if ($('bitrate-mode').value === 'manual' && !$('bitrate-value').validity.valid) { $('advanced-options').open = true; $('bitrate-value').reportValidity(); return; }
   const appOnly = $('system-audio').checked && audioMode() === 'application';
@@ -1172,6 +1318,7 @@ function stopSharing() {
 // Camera is a separate, explicit capture: video only, granted once per click by the main process.
 async function startCamera() {
   if (cameraStream || cameraStarting) return;
+  if (shareBlocked) { notice('Quem criou a sala bloqueou sua transmissão.', true); return; }
   if (!roomCamera) { notice('Quem criou a sala precisa estar no Concord 0.7.0 ou mais novo para usar a câmera.', true); return; }
   const generation = ++cameraGeneration; cameraStarting = true; lockSettings(Boolean(stream)); notice('');
   try {
@@ -1419,12 +1566,34 @@ $('discord-friends-authorize').onclick = async () => {
   if (config.discord?.social) void openDiscordFriends();
 };
 $('close-member-profile').onclick = closeMemberProfile;
-// Per-person volume (voice and stream), the same value as the slider on their stream tile.
-$('member-volume').oninput = () => {
-  if (!viewedMember) return;
-  volumes.set(viewedMember, Number($('member-volume').value)); applyAudio();
-  const slider = tiles.get(viewedMember)?.top.querySelector('.tile-volume input'); if (slider) slider.value = $('member-volume').value;
-};
+const menuKeyPressed = event => (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) && !event.ctrlKey && !event.altKey && !event.metaKey;
+const menuTarget = element => element?.closest?.(MENU_TARGETS);
+document.addEventListener('contextmenu', event => {
+  if (event.target.closest?.('#member-menu')) { event.preventDefault(); return; }
+  const target = menuTarget(event.target); if (!target) return;
+  // A keyboard menu was just handled and no mouse press came after it: this is its echo.
+  event.preventDefault(); if (menuKeyAt > pointerAt && Date.now() - menuKeyAt < 500) return;
+  openMemberMenu(target.dataset.member.replace(/:camera$/, ''), { x: event.clientX, y: event.clientY }, target);
+});
+document.addEventListener('keydown', event => {
+  const target = menuKeyPressed(event) && menuTarget(document.activeElement); if (!target) return;
+  event.preventDefault(); menuKeyAt = Date.now(); openMemberMenu(target.dataset.member.replace(/:camera$/, ''), anchorPoint(target), target);
+});
+// Arrows move between controls (Left/Right still adjust a slider), Tab stays inside, Esc and the menu key close.
+$('member-menu').addEventListener('keydown', event => {
+  event.stopPropagation();
+  const controls = menuControls(), index = controls.indexOf(document.activeElement), range = document.activeElement?.type === 'range';
+  const go = position => { event.preventDefault(); controls[(position + controls.length) % controls.length]?.focus(); };
+  if (event.key === 'Escape' || menuKeyPressed(event)) { event.preventDefault(); if (event.key !== 'Escape') menuKeyAt = Date.now(); closeMemberMenu(true); }
+  else if (event.key === 'ArrowDown') go(index + 1); else if (event.key === 'ArrowUp') go(index - 1);
+  else if (event.key === 'Tab') go(index + (event.shiftKey ? -1 : 1));
+  else if (event.key === 'Home' && !range) go(0); else if (event.key === 'End' && !range) go(controls.length - 1);
+});
+document.addEventListener('pointerdown', event => { pointerAt = Date.now(); if (menuMember && !event.target.closest?.('#member-menu')) closeMemberMenu(); }, true);
+addEventListener('resize', () => closeMemberMenu()); document.addEventListener('fullscreenchange', () => closeMemberMenu());
+$('confirm-kick').onclick = () => { const id = kickTarget; closeKick(); if (id) moderate(id, 'kick'); };
+$('cancel-kick').onclick = closeKick;
+$('kick-dialog').addEventListener('cancel', event => { event.preventDefault(); closeKick(); });
 $('member-profile-edit').onclick = () => { closeMemberProfile(); void chooseName(); };
 $('member-profile').addEventListener('cancel', event => { event.preventDefault(); closeMemberProfile(); });
 $('member-profile').addEventListener('keydown', event => { if (event.key === 'Escape') event.stopPropagation(); });
@@ -1454,9 +1623,9 @@ $('quality').onchange = $('fps').onchange = $('bitrate-mode').onchange = () => {
 $('bitrate-slider').oninput = () => { $('bitrate-value').value = $('bitrate-slider').value; updateBitrateControls(); savePreferences(); };
 $('bitrate-value').oninput = () => { if ($('bitrate-value').validity.valid) { $('bitrate-slider').value = $('bitrate-value').value; updateBitrateControls(); savePreferences(); } };
 $('bar-camera').onclick = () => { if (cameraStream) stopCamera(); else void startCamera(); };
-$('bar-screen').onclick = () => { if (!$('share-dialog').open) { $('share-dialog').showModal(); if (!stream) void loadShareSources(); } };
+$('bar-screen').onclick = () => { if (shareBlocked && !stream) { notice('Quem criou a sala bloqueou sua transmissão.', true); return; } if (!$('share-dialog').open) { $('share-dialog').showModal(); if (!stream) void loadShareSources(); } };
 $('close-share').onclick = () => $('share-dialog').close();
-$('bar-mic').onclick = () => { if (voiceTrack) setVoiceMuted(!voiceMuted && !muted); else { voiceMuted = false; savePreferences(); void startVoice(); } };
+$('bar-mic').onclick = () => { if (forceMuted) { notice('Quem criou a sala mutou você para todos. Só essa pessoa pode liberar seu microfone.', true); return; } if (voiceTrack) setVoiceMuted(!voiceMuted && !muted); else { voiceMuted = false; savePreferences(); void startVoice(); } };
 for (const kind of Object.keys(deviceKinds)) $(kind + '-menu-button').onclick = () => void openDeviceMenu(kind);
 $('device-menu').addEventListener('keydown', event => {
   const items = [...$('device-menu').querySelectorAll('.device-option')], index = items.indexOf(document.activeElement);
@@ -1535,7 +1704,7 @@ addEventListener('pointerup', () => $('volume').parentElement.classList.remove('
 addEventListener('pointercancel', () => $('volume').parentElement.classList.remove('adjusting'));
 $('fullscreen-button').onclick = () => { const action = document.fullscreenElement ? document.exitFullscreen() : $('stage').requestFullscreen(); action.catch(error => notice(error.message, true)); };
 document.addEventListener('keydown', event => {
-  if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || document.body.dataset.view !== 'room' || document.querySelector('dialog[open]')) return;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || document.body.dataset.view !== 'room' || document.querySelector('dialog[open]') || menuMember) return;
   if (event.target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"]')) return;
   const key = event.key.toLowerCase();
   if (key === 'm') { event.preventDefault(); $('sound-button').click(); }

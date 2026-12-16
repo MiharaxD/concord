@@ -47,7 +47,8 @@ A sala roda no PC de quem criou. Não existe servidor do Concord no meio.
 
 | Recurso | O que oferece |
 | --- | --- |
-| Call de voz | Microfone abre ao entrar na sala; mute, ensurdecer, troca de microfone e volume por pessoa |
+| Call de voz | Microfone abre ao entrar na sala; mute, ensurdecer, troca de microfone e volume de voz e da transmissão separados por pessoa |
+| Menu da pessoa | Clique direito (ou Shift+F10) em alguém: perfil, volumes, assistir em destaque, mencionar no chat; quem criou a sala também muta para todos, bloqueia a transmissão ou expulsa |
 | Transmissões | Várias telas ao mesmo tempo, grade adaptável, foco e tela cheia |
 | Câmera | Sozinha ou junto com a tela, no canto, em tela cheia ou em quadro separado |
 | Chat | Texto, imagens, vídeos e arquivos de qualquer tamanho; some quando a sala fecha |

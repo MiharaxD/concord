@@ -16,7 +16,7 @@ function inbox(ws) {
     if (index >= 0) { const [entry] = waiters.splice(index, 1); clearTimeout(entry.timer); entry.resolve(item); }
     else items.push(item);
   });
-  return (predicate = () => true) => {
+  const read = (predicate = () => true) => {
     const index = items.findIndex(predicate);
     if (index >= 0) return Promise.resolve(items.splice(index, 1)[0]);
     return new Promise((resolve, reject) => {
@@ -24,15 +24,17 @@ function inbox(ws) {
       waiters.push(entry);
     });
   };
+  read.clear = () => { items.length = 0; };
+  return read;
 }
 async function setup(t, options = {}) {
   const app = await createConcord({ port: 0, ...options }).listen();
   t.after(() => app.close());
-  async function socket(role, token = role === 'host' ? app.hostToken : app.guestToken, profile = { name: 'Amigo' }) {
-    const ws = new WebSocket(app.address.replace('http:', 'ws:') + '/socket', { origin: app.address });
+  async function socket(role, token = role === 'host' ? app.hostToken : app.guestToken, profile = { name: 'Amigo' }, extra = {}, query = '') {
+    const ws = new WebSocket(app.address.replace('http:', 'ws:') + '/socket' + query, { origin: app.address });
     const read = inbox(ws); await once(ws, 'open');
     const closed = once(ws, 'close');
-    ws.send(JSON.stringify({ type: 'auth', role, token, profile }));
+    ws.send(JSON.stringify({ type: 'auth', role, token, profile, ...extra }));
     return { ws, read, closed, send: msg => ws.send(JSON.stringify(msg)) };
   }
   const api = (route, method = 'GET', extra = {}) => fetch(app.address + route, { method, headers: { 'x-concord-host': app.hostToken, ...extra } });
@@ -170,4 +172,59 @@ test('429 bloqueia novos processos e reabrir respeita o prazo sem afetar a sala'
   assert.equal((await second.api('/api/tunnel', 'POST')).status, 503);
   assert.equal((await (await second.api('/api/session')).json()).inviteError.retryAt, session.inviteError.retryAt);
   assert.equal((await readFile(file, 'utf8')).trim().split('\n').length, 1, 'reinício não burla limite');
+});
+
+test('Moderação: só o dono expulsa, muta para todos e bloqueia; convidado e ponte P2P não conseguem', async t => {
+  const { socket } = await setup(t); const host = await socket('host'); await host.read(msg => msg.type === 'welcome');
+  const voice = { features: ['camera', 'voice'] };
+  const a = await socket('viewer', undefined, { name: 'A' }, { ...voice, resume: 'resume-key-a-0123456789' }), aw = await a.read(msg => msg.type === 'welcome');
+  const b = await socket('viewer', undefined, { name: 'B' }, voice), bw = await b.read(msg => msg.type === 'welcome');
+  const member = (msg, id) => msg.members.find(item => item.id === id);
+  a.send({ type: 'stream-state', active: true, voice: true });
+  await host.read(msg => msg.type === 'room' && member(msg, aw.self)?.stream.voice && member(msg, aw.self).stream.active);
+  // A guest (or a P2P bridge with the owner's key) cannot moderate anyone.
+  for (const action of ['kick', 'mute', 'block-share']) { b.send({ type: 'moderate', to: aw.self, action }); b.send({ type: 'moderate', to: 'host', action }); }
+  const bridged = await socket('host', undefined, { name: 'X' }, {}, '?via=p2p'); assert.equal((await bridged.closed)[0], 4001);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(a.ws.readyState, WebSocket.OPEN); assert.equal(host.ws.readyState, WebSocket.OPEN);
+  await assert.rejects(host.read(msg => msg.type === 'room' && (member(msg, aw.self)?.forceMuted || member(msg, aw.self)?.shareBlocked)));
+  {
+    // Mute for everyone: voice reported off for every client, relay voice refused and dropped without closing.
+    a.send({ type: 'relay-start', stream: 'voice', to: [bw.self], mime: 'audio/webm;codecs=opus' }); await b.read(msg => msg.type === 'relay-start' && msg.stream === 'voice');
+    host.send({ type: 'moderate', to: aw.self, action: 'mute' });
+    const muted = await b.read(msg => msg.type === 'room' && member(msg, aw.self)?.forceMuted);
+    assert.equal(member(muted, aw.self).stream.voice, false); assert.equal(member(muted, aw.self).stream.active, true);
+    assert.equal(member(await a.read(msg => msg.type === 'room' && member(msg, aw.self)?.forceMuted), aw.self).forceMuted, true, 'a pessoa vê que foi mutada');
+    b.read.clear(); a.send({ type: 'stream-state', active: true, voice: true, muted: false });
+    assert.equal(member(await b.read(msg => msg.type === 'room'), aw.self).stream.voice, false, 'não consegue desmutar sozinha');
+    a.send({ type: 'relay-stream', stream: 'voice' }); a.ws.send(Buffer.from([1, 2, 3]));
+    a.send({ type: 'relay-start', stream: 'voice', to: [bw.self], mime: 'audio/webm;codecs=opus' });
+    await assert.rejects(b.read(msg => Buffer.isBuffer(msg) || msg.type === 'relay-start'));
+    assert.equal(a.ws.readyState, WebSocket.OPEN);
+    host.send({ type: 'moderate', to: aw.self, action: 'unmute' });
+    const back = await b.read(msg => msg.type === 'room' && !member(msg, aw.self)?.forceMuted); assert.equal(member(back, aw.self).stream.voice, true);
+    assert.equal((await a.read(msg => msg.type === 'fallback')).from, bw.self, 'relay da voz pede codificador novo ao desmutar');
+  }
+  // Blocking ends the share for everyone and keeps it off; media is dropped without closing the socket.
+  host.send({ type: 'moderate', to: aw.self, action: 'block-share' });
+  const blocked = await b.read(msg => msg.type === 'room' && member(msg, aw.self)?.shareBlocked);
+  assert.equal(member(blocked, aw.self).stream.active, false); assert.equal(member(blocked, aw.self).stream.voice, true, 'voz continua');
+  b.read.clear(); a.send({ type: 'stream-state', active: true, screen: true, voice: true });
+  assert.equal(member(await b.read(msg => msg.type === 'room'), aw.self).stream.active, false);
+  a.send({ type: 'relay-stream', stream: 'screen' }); a.ws.send(Buffer.from([4, 5])); await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(a.ws.readyState, WebSocket.OPEN);
+  // Restrictions survive an automatic reconnect with the same key, not a new one.
+  host.send({ type: 'moderate', to: aw.self, action: 'mute' }); await host.read(msg => msg.type === 'room' && member(msg, aw.self)?.forceMuted);
+  a.ws.close(); await a.closed;
+  const again = await socket('viewer', undefined, { name: 'A' }, { ...voice, resume: 'resume-key-a-0123456789' }), agw = await again.read(msg => msg.type === 'welcome');
+  assert.equal(member(agw, agw.self).forceMuted, true); assert.equal(member(agw, agw.self).shareBlocked, true);
+  const fresh = await socket('viewer', undefined, { name: 'C' }, { ...voice, resume: 'another-key-0123456789' }), fw = await fresh.read(msg => msg.type === 'welcome');
+  assert.equal(member(fw, fw.self).forceMuted, undefined);
+  host.send({ type: 'moderate', to: agw.self, action: 'allow-share' }); host.send({ type: 'moderate', to: agw.self, action: 'unmute' });
+  await host.read(msg => msg.type === 'room' && !member(msg, agw.self)?.shareBlocked && !member(msg, agw.self)?.forceMuted);
+  again.send({ type: 'stream-state', active: true, voice: true }); await host.read(msg => msg.type === 'room' && member(msg, agw.self)?.stream.active);
+  // Kick: the person is told and the socket closes with a final code; the owner cannot be targeted.
+  host.send({ type: 'moderate', to: 'host', action: 'kick' }); host.send({ type: 'moderate', to: bw.self, action: 'kick' });
+  await b.read(msg => msg.type === 'kicked'); const [code, reason] = await b.closed; assert.equal(code, 4003); assert.match(String(reason), /removido/);
+  await host.read(msg => msg.type === 'room' && !member(msg, bw.self)); assert.equal(host.ws.readyState, WebSocket.OPEN);
 });

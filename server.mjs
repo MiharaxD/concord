@@ -12,7 +12,7 @@ import { visualProfile } from './public/profile.js';
 import inviteRetry from './desktop/invite-retry.cjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const CHAT_ID = /^[A-Za-z0-9_-]{8,40}$/, CHUNK_PREFIX = '{"type":"chat-chunk"', CHUNK_MESSAGE_MAX = 1_100_000;
+const CHAT_ID = /^[A-Za-z0-9_-]{8,40}$/, RESUME_ID = /^[A-Za-z0-9_-]{16,64}$/, MODERATION = ['kick', 'mute', 'unmute', 'block-share', 'allow-share'], CHUNK_PREFIX = '{"type":"chat-chunk"', CHUNK_MESSAGE_MAX = 1_100_000;
 const secret = () => randomBytes(32).toString('base64url');
 const same = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const send = (ws, value) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value)); };
@@ -26,7 +26,12 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
   let inviteError = null;
   const retry = inviteRetry.createInviteRetry(path.join(tunnelCwd, 'invite-retry.json'));
   const members = new Map();
-  const roster = () => [...members.values()].map(ws => ({ id: ws.memberId, ...ws.profile, stream: ws.streamState, features: ws.features }));
+  // 0.9.7+: host moderation. A muted member's voice is reported as off, so every client (old ones too) drops it;
+  // `forceMuted`/`shareBlocked` only appear when set. Restrictions survive an automatic reconnect (same `resume` key).
+  const restricted = new Map();
+  const voiceOn = ws => Boolean(ws.streamState.voice) && !ws.moderation.muted;
+  const roster = () => [...members.values()].map(ws => ({ id: ws.memberId, ...ws.profile, stream: ws.moderation.muted ? { ...ws.streamState, voice: false } : ws.streamState, features: ws.features,
+    ...(ws.moderation.muted ? { forceMuted: true } : {}), ...(ws.moderation.blocked ? { shareBlocked: true } : {}) }));
   const broadcast = value => { for (const peer of members.values()) send(peer, value); };
   const sockets = new Set();
   const attempts = new Map();
@@ -182,6 +187,33 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
     for (const peer of others(ws)) send(peer, chunk);
     send(ws, { type: 'chat-ack', file: chunk.file, seq: chunk.seq });
   }
+  const unshared = { active: false, screen: false, camera: false, label: '', quality: '', relay: false };
+  function remember(ws) {
+    if (!ws.resume) return;
+    restricted.delete(ws.resume);
+    if (ws.moderation.muted || ws.moderation.blocked) restricted.set(ws.resume, { ...ws.moderation });
+    if (restricted.size > 32) restricted.delete(restricted.keys().next().value);
+  }
+  // Only the authenticated host (local, never ?via=p2p) reaches this; the target is always a guest.
+  function moderate(peer, action) {
+    if (action === 'kick') {
+      send(peer, { type: 'kicked' }); peer.close(4003, 'Você foi removido da sala por quem a criou.'); return;
+    }
+    const mod = peer.moderation;
+    if (action === 'mute' || action === 'unmute') {
+      const muted = action === 'mute'; if (mod.muted === muted) return;
+      mod.muted = muted;
+      if (muted) { peer.mutedTargets = new Set(peer.voiceTargets); peer.voiceTargets.clear(); }
+    } else {
+      const blocked = action === 'block-share'; if (mod.blocked === blocked) return;
+      mod.blocked = blocked;
+      if (blocked) { Object.assign(peer.streamState, unshared); peer.relayTargets.clear(); peer.cameraTargets.clear(); }
+    }
+    remember(peer); broadcast({ type: 'room', members: roster() });
+    // Relay listeners reset their voice player while muted; asking for a fresh encoder restores it (old clients too).
+    if (action === 'unmute') for (const id of peer.mutedTargets || []) if (members.has(id)) send(peer, { type: 'fallback', from: id, restart: true });
+    if (action === 'unmute') peer.mutedTargets = undefined;
+  }
   const server = http.createServer(async (req, res) => {
     headers(res);
     try {
@@ -192,7 +224,7 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
         if (url.pathname === '/api/tunnel' && req.method === 'POST') { await openTunnel(); return json(res, 200, session()); }
         if (url.pathname === '/api/tunnel' && req.method === 'DELETE') { stopTunnel(); return json(res, 200, session()); }
         if (url.pathname === '/api/invite' && req.method === 'POST') {
-          guestToken = secret(); inviteToken = randomBytes(16).toString('base64url');
+          guestToken = secret(); inviteToken = randomBytes(16).toString('base64url'); restricted.clear();
           for (const member of members.values()) if (member.role === 'viewer') member.close(4003, 'Convite substituído');
           return json(res, 200, session());
         }
@@ -248,6 +280,8 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
           ws.role = 'viewer'; ws.memberId = randomBytes(12).toString('base64url');
         } else { ws.close(4001, 'Convite inválido ou expirado'); return; }
         ws.profile = visualProfile(auth.profile); ws.profile.name ||= 'Amigo';
+        ws.resume = ws.role === 'viewer' && typeof auth.resume === 'string' && RESUME_ID.test(auth.resume) ? auth.resume : '';
+        ws.moderation = { muted: false, blocked: false, ...restricted.get(ws.resume) };
         ws.streamState = { active: false }; ws.relayTargets = new Set(); ws.cameraTargets = new Set(); ws.voiceTargets = new Set(); ws.relayStream = 'screen';
         ws.chatTimes = []; ws.chatFiles = new Map(); ws.chatQueue = Promise.resolve();
         // 0.7.0+: members that can send/receive a second (camera) video.
@@ -261,6 +295,8 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
       if (ws.readyState !== WebSocket.OPEN) return;
       if (binary) {
         const targets = ws.relayStream === 'camera' ? ws.cameraTargets : ws.relayStream === 'voice' ? ws.voiceTargets : ws.relayTargets;
+        // Moderated media is dropped quietly: an old client keeps encoding until it notices, and must not be thrown out.
+        if (ws.relayStream === 'voice' ? ws.moderation.muted : ws.moderation.blocked) return;
         if (ws.relayStream === 'voice' ? !ws.streamState.voice : !ws.streamState.active) { ws.close(4001, 'Inicie sua transmissão antes de enviar mídia'); return; }
         // A target may have just left; late chunks are dropped instead of closing the publisher.
         if (!targets.size) return;
@@ -291,8 +327,9 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
         // Clients before 0.7.0 send only `active`, which always meant the screen.
         ws.streamState = { active, screen: active && (msg.screen === undefined || Boolean(msg.screen)), camera: active && Boolean(msg.camera), label: String(msg.label || '').slice(0, 120), quality: String(msg.quality || '').slice(0, 60), relay: Boolean(msg.relay),
           voice: ws.features.includes('voice') && Boolean(msg.voice), muted: Boolean(msg.muted) };
+        if (ws.moderation.blocked) Object.assign(ws.streamState, unshared);
         if (!ws.streamState.active) { ws.relayTargets.clear(); ws.cameraTargets.clear(); }
-        if (!ws.streamState.voice) ws.voiceTargets.clear();
+        if (!voiceOn(ws)) ws.voiceTargets.clear();
         broadcast({ type: 'room', members: roster() });
       } else if (msg.type === 'chat') {
         chat(ws, msg);
@@ -304,7 +341,10 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
       } else if (msg.type === 'relay-stream') {
         // Selects which of this member's encoders the following binary chunks belong to.
         ws.relayStream = ['camera', 'voice'].includes(msg.stream) ? msg.stream : 'screen';
-      } else if (msg.type === 'relay-start' && (msg.stream === 'voice' ? ws.streamState.voice : ws.streamState.active)) {
+      } else if (msg.type === 'moderate') {
+        const peer = members.get(msg.to);
+        if (ws === host && ws.role === 'host' && peer && peer !== ws && peer.role === 'viewer' && MODERATION.includes(msg.action)) moderate(peer, msg.action);
+      } else if (msg.type === 'relay-start' && (msg.stream === 'voice' ? voiceOn(ws) : ws.streamState.active)) {
         if (!(msg.stream === 'voice' ? /^audio\/webm;codecs=opus$/ : /^video\/webm;codecs=vp8(?:,opus)?$/).test(msg.mime || '')) return;
         const ids = Array.isArray(msg.to) ? msg.to.slice(0, 8) : [];
         const targets = new Set(ids.filter(id => id !== ws.memberId && members.has(id)));
@@ -319,6 +359,8 @@ export function createConcord({ port = 4173, cloudflared, publicUrl = '', tunnel
       if (ws === host) host = undefined;
       if (members.get(ws.memberId) === ws) {
         members.delete(ws.memberId);
+        // A reconnect may already be in with the same key; the newer socket's state wins.
+        if (![...members.values()].some(peer => ws.resume && peer.resume === ws.resume)) remember(ws);
         for (const peer of members.values()) { peer.relayTargets.delete(ws.memberId); peer.cameraTargets.delete(ws.memberId); peer.voiceTargets.delete(ws.memberId); }
         broadcast({ type: 'room', members: roster() });
       }

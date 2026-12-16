@@ -1,6 +1,6 @@
 {
   "name": "concord",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "private": true,
   "author": "Concord",
   "license": "UNLICENSED",
@@ -26,6 +26,7 @@
     "test:camera": "node tests/camera.mjs",
     "test:chat": "node tests/chat.mjs",
     "test:voice": "node tests/voice.mjs",
+    "test:moderation": "node tests/moderation.mjs",
     "test:experience": "node tests/experience.mjs",
     "test:room-ux": "node tests/room-ux.mjs",
     "test:app-audio": "node tests/app-audio-support.mjs",
