@@ -37,6 +37,12 @@ async function api(url, options = {}, allow404 = false) {
 const notes = [
       `## Novidades do Concord ${pkg.version}`,
       '',
+      '- **Volume de voz e da transmissão separados:** cada pessoa tem um volume para a voz e outro para o som da tela dela, cada um com seu próprio mudo. Vale só para você, e um não mexe no outro.',
+      '- **Menu da pessoa:** clique com o botão direito em alguém (na lista, no cartão ou na transmissão), ou use Shift+F10, para ver o perfil, ajustar os volumes, assistir em destaque ou em tela cheia e mencionar no chat.',
+      '- **Para quem criou a sala:** no mesmo menu, mutar alguém para todos, bloquear a transmissão (tela e câmera) e expulsar da sala, com confirmação. Tudo pode ser desfeito, e quem foi mutado ou bloqueado vê um aviso.',
+      '',
+      '### Da 0.9.6',
+      '',
       '- **Sons de entrada e saída:** um som quando alguém entra na sala e outro quando sai. Seguem o volume da sala e não tocam com o som desligado.',
       '- **Som só de um app no Windows 10:** o Concord agora testa se o Windows consegue separar o som de um app. No Windows 10 versão 2004 ou mais recente a opção fica liberada (antes exigia Windows 11). Em Windows mais antigo ela aparece desativada com o motivo, e a transmissão segue com o som do computador.',
       '',
